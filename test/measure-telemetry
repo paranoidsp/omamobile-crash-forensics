@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Cost of the watcher on this machine: (1) CPU per telemetry sample, from N back-to-back samples
+of the real /sys and /proc; (2) the watcher itself at 1 Hz for S seconds (idle kmsg stand-in, pmsg
+to a file), as CPU seconds per wall second. Not part of check(): timing, not correctness.
+  test/measure-telemetry STAGED_ROOT [N=2000] [S=60]"""
+import importlib.machinery
+import importlib.util
+import os
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+
+root = sys.argv[1]
+n = int(sys.argv[2]) if len(sys.argv) > 2 else 2000
+secs = int(sys.argv[3]) if len(sys.argv) > 3 else 60
+os.environ["OMAMOBILE_CRASH_SHARE"] = os.path.join(root, "usr/share/omamobile-crash-forensics")
+loader = importlib.machinery.SourceFileLoader("oc", os.path.join(root, "usr/bin/omamobile-crash"))
+spec = importlib.util.spec_from_loader("oc", loader)
+oc = importlib.util.module_from_spec(spec)
+loader.exec_module(oc)
+t = tempfile.mkdtemp(prefix="crash-measure-")
+conf = os.path.join(t, "c.conf")
+with open(conf, "w") as f:
+    f.write("STATE_DIR=%s/state\nRUN_DIR=%s/run\nPMSG=%s/pmsg\nKMSG=%s/kmsg\nETC_CONF=/nonexistent\nPACKAGES=''\n"
+            "THERMAL_MATCH=''\nTHERMAL_MAX_ZONES=24\n" % (t, t, t, t))
+open(t + "/kmsg", "w").close()
+open(t + "/pmsg", "w").close()
+os.environ["OMAMOBILE_CRASH_CONF"] = conf
+cfg = oc.load_config()
+tel = oc.Telemetry(cfg)
+print("zones read per sample: %d, devfreq %s, battery %s, remoteprocs %d"
+      % (len(tel.zones), tel.devfreq, tel.bat, len(tel.rprocs)))
+tel.sample()
+r0 = resource.getrusage(resource.RUSAGE_SELF)
+w0 = time.monotonic()
+for _ in range(n):
+    tel.sample()
+r1 = resource.getrusage(resource.RUSAGE_SELF)
+cpu = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
+print("per sample: %.3f ms CPU (%.3f ms wall) -> at 1 Hz %.3f %% of one core"
+      % (1000 * cpu / n, 1000 * (time.monotonic() - w0) / n, 100 * cpu / n))
+env = dict(os.environ)
+p = subprocess.Popen([sys.executable, "-I", os.path.join(root, "usr/bin/omamobile-crash"), "watch"], env=env,
+                     stdout=subprocess.DEVNULL)
+time.sleep(3)
+st = open("/proc/%d/stat" % p.pid).read().rsplit(")", 1)[1].split()
+c0 = (int(st[11]) + int(st[12])) / os.sysconf("SC_CLK_TCK")
+time.sleep(secs)
+st = open("/proc/%d/stat" % p.pid).read().rsplit(")", 1)[1].split()
+c1 = (int(st[11]) + int(st[12])) / os.sysconf("SC_CLK_TCK")
+rss = [l for l in open("/proc/%d/status" % p.pid) if l.startswith("VmRSS")][0].split()[1]
+p.terminate()
+p.wait()
+print("watcher at 1 Hz for %d s: %.2f s CPU = %.3f %% of one core, RSS %s kB" % (secs, c1 - c0, 100 * (c1 - c0) / secs, rss))
+import shutil
+shutil.rmtree(t, True)

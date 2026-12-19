@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+# Units are enabled by the package's wants links; start them now so the
+# evidence starts with this boot, not the next one.
+post_install() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  udevadm control --reload >/dev/null 2>&1 || true
+  # persistent journal: with /var/log/journal present journald (Storage=auto) already writes there
+  systemd-tmpfiles --create --prefix /var/log/journal >/dev/null 2>&1 || true
+  journalctl --flush >/dev/null 2>&1 || true
+  systemctl start omamobile-crash-boot.service omamobile-crash-watch.service >/dev/null 2>&1 || true
+  echo "==> crash forensics: /var/lib/mobile-os/crash ('omamobile-crash status')"
+}
+
+post_upgrade() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  udevadm control --reload >/dev/null 2>&1 || true
+  systemctl try-restart omamobile-crash-watch.service >/dev/null 2>&1 || true
+}
+
+pre_remove() {
+  systemctl stop omamobile-crash-watch.service >/dev/null 2>&1 || true
+}

@@ -1,0 +1,65 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Offline tests for omamobile-crash-forensics (run by check(); any architecture):
+# scripts parse, the staged layout, unit wiring, shellcheck when available, then
+# test/offline.py against a fake kmsg stream, devcoredumps, sysfs, pstore and journal.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
+bash -n install || fail "install parses"
+bash -n test/all || fail "test/all parses"
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-crash test/offline.py \
+  || fail "python parses"
+for f in bin/omamobile-crash install test/all test/offline.py share/defaults.conf share/profiles/*.conf \
+         vendor/systemd/system/*.service vendor/udev/rules.d/*.rules vendor/systemd/journald.conf.d/*.conf; do
+  grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
+done
+pass "scripts parse and carry SPDX headers"
+if command -v shellcheck >/dev/null; then
+  shellcheck -s bash install test/all omamobile-crash-forensics.install || fail "shellcheck"
+  pass "shellcheck"
+fi
+
+grep -c '\.\./\.\.' install >/dev/null && fail "install reaches outside the package directory"
+./install "$tmp/root"
+r=$tmp/root
+for f in usr/bin/omamobile-crash usr/share/omamobile-crash-forensics/defaults.conf \
+         "usr/share/omamobile-crash-forensics/profiles/qcom,sm8150.conf" usr/share/omamobile-crash-forensics/version \
+         usr/lib/systemd/system/omamobile-crash-watch.service usr/lib/systemd/system/omamobile-crash-boot.service \
+         usr/lib/systemd/system/omamobile-crash-devcoredump@.service usr/lib/udev/rules.d/70-omamobile-crash-devcoredump.rules \
+         usr/lib/systemd/journald.conf.d/50-omamobile-crash-forensics.conf etc/omamobile/crash-forensics.conf \
+         usr/share/doc/omamobile-crash-forensics/README.md usr/share/licenses/omamobile-crash-forensics/LICENSE; do
+  [[ -f $r/$f ]] || fail "install stages $f"
+done
+[[ -x $r/usr/bin/omamobile-crash ]] || fail "omamobile-crash is executable"
+pass "install stages the layout"
+
+while IFS= read -r -d '' l; do
+  [[ -f $(dirname "$l")/$(readlink "$l") ]] || fail "dangling wants link $l"
+done < <(find "$r/usr/lib/systemd" -type l -print0)
+for u in omamobile-crash-watch omamobile-crash-boot; do
+  [[ -L $r/usr/lib/systemd/system/multi-user.target.wants/$u.service ]] || fail "$u is enabled"
+done
+for u in "$r"/usr/lib/systemd/system/*.service; do
+  grep -c '^ExecStart=/usr/bin/omamobile-crash ' "$u" >/dev/null || fail "${u##*/} runs omamobile-crash"
+  grep -c '^StateDirectory=mobile-os/crash$' "$u" >/dev/null || fail "${u##*/} owns the state directory"
+done
+grep -c 'SYSTEMD_WANTS}+="omamobile-crash-devcoredump@%k.service"' "$r/usr/lib/udev/rules.d/70-omamobile-crash-devcoredump.rules" \
+  >/dev/null || fail "udev rule starts the devcoredump unit"
+grep -c '^ExecStop=/usr/bin/omamobile-crash shutdown$' "$r/usr/lib/systemd/system/omamobile-crash-boot.service" >/dev/null \
+  || fail "clean shutdowns are marked"
+if command -v systemd-analyze >/dev/null; then
+  SYSTEMD_LOG_LEVEL=err systemd-analyze verify --root="$r" --man=no \
+    "$r"/usr/lib/systemd/system/omamobile-crash-{watch,boot}.service 2>&1 \
+    | grep -v -E 'Command /usr/bin/omamobile-crash is not executable|not found|Unit .* not found' | grep . && fail "systemd-analyze verify"
+  pass "systemd-analyze verify"
+fi
+# nothing in the package touches block devices or modem storage
+grep -n -E '/dev/(sd|mmcblk|block|disk)|modemst|fsg|persist|rmtfs' bin/omamobile-crash share/defaults.conf \
+  && fail "no block devices or modem storage"
+pass "unit wiring and no block-device access"
+
+python3 -I test/offline.py "$r"

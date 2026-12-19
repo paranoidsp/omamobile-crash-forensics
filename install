@@ -1,0 +1,26 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Stage omamobile-crash-forensics into DESTDIR. Enables its two units through
+# vendor wants links; changes nothing on the running system by itself.
+#   ./install DESTDIR
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+destination=${1:?Usage: ./install DESTDIR}
+[[ $destination == /* && $destination != "/" ]] || { echo "Use an absolute staging directory" >&2; exit 1; }
+install -Dm755 bin/omamobile-crash "$destination/usr/bin/omamobile-crash"
+install -Dm644 share/defaults.conf "$destination/usr/share/omamobile-crash-forensics/defaults.conf"
+for file in share/profiles/*.conf; do
+  install -Dm644 "$file" "$destination/usr/share/omamobile-crash-forensics/profiles/${file##*/}"
+done
+install -Dm644 version "$destination/usr/share/omamobile-crash-forensics/version"
+while IFS= read -r -d '' file; do
+  install -Dm644 "$file" "$destination/usr/lib/${file#vendor/}"
+done < <(find vendor -type f -print0)
+while IFS= read -r -d '' file; do
+  install -d "$destination/usr/lib/$(dirname "${file#vendor/}")"
+  ln -sfn "$(readlink "$file")" "$destination/usr/lib/${file#vendor/}"
+done < <(find vendor -type l -print0)
+install -Dm644 etc/crash-forensics.conf "$destination/etc/omamobile/crash-forensics.conf"
+install -d "$destination/usr/lib/omamobile/crash-forensics.d"
+install -Dm644 README.md "$destination/usr/share/doc/omamobile-crash-forensics/README.md"
+install -Dm644 LICENSE "$destination/usr/share/licenses/omamobile-crash-forensics/LICENSE"

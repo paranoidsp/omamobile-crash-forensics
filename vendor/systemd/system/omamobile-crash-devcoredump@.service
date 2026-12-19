@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Crash forensics: save devcoredump %i before the kernel drops it
+Documentation=file:///usr/share/doc/omamobile-crash-forensics/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/omamobile-crash devcoredump %i
+StateDirectory=mobile-os/crash
+StateDirectoryMode=0700
+RuntimeDirectory=omamobile-crash
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=240
+NoNewPrivileges=yes
+ProtectHome=read-only

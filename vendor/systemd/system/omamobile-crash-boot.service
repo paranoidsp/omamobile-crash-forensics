@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Crash forensics: record how the previous boot ended (boots.tsv), mark clean shutdowns
+Documentation=file:///usr/share/doc/omamobile-crash-forensics/README.md
+After=local-fs.target systemd-pstore.service systemd-journald.service sys-kernel-debug.mount systemd-journal-flush.service
+Wants=systemd-pstore.service
+DefaultDependencies=no
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/omamobile-crash boot
+# runs only when the unit is stopped, i.e. at an orderly shutdown or reboot
+ExecStop=/usr/bin/omamobile-crash shutdown
+StateDirectory=mobile-os/crash
+StateDirectoryMode=0700
+TimeoutStartSec=90
+NoNewPrivileges=yes
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

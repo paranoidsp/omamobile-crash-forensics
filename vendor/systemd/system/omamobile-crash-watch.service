@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Crash forensics: kernel fault lines (fsync'd + pstore pmsg), GPU telemetry, devcoredump capture
+Documentation=file:///usr/share/doc/omamobile-crash-forensics/README.md
+After=local-fs.target systemd-pstore.service omamobile-crash-boot.service
+Wants=omamobile-crash-boot.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/omamobile-crash watch
+Restart=always
+RestartSec=2
+StateDirectory=mobile-os/crash
+StateDirectoryMode=0700
+RuntimeDirectory=omamobile-crash
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+# not niced or CPU-capped: a fault line must reach pmsg before a reset, and a devcoredump read
+# re-renders the dump for every 4 KiB page (drm_coredump_printer), so it needs the CPU while it runs
+MemoryMax=96M
+IOSchedulingClass=best-effort
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+# A new devcoredump (GPU hang/fault, display, firmware...): save it before the kernel's 5-minute
+# expiry. omamobile-crash decides from DEVCD_MATCH whether it is kept; the watcher also saves
+# GPU dumps directly when it sees the fault line, and scans every minute as a backstop.
+ACTION=="add", SUBSYSTEM=="devcoredump", KERNEL=="devcd*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="omamobile-crash-devcoredump@%k.service"

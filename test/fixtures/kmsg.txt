@@ -1,0 +1,14 @@
+6,1,1000000,-;Booting Linux on physical CPU 0x0000000000 [0x411fd400]
+6,2,2000000,-;Machine model: Synthetic Test Phone
+4,3,5550000,-;arm-smmu 15000000.iommu: Unhandled context fault: fsr=0x402, iova=0x9c714800, fsynr=0x1, cbfrsynra=0x800, cb=1
+6,4,9000000,-;wlan0: associated
+6,5,60000000,-;usb 1-1: new high-speed USB device number 2 using xhci-hcd
+4,6,180000000,-;adreno 2c00000.gpu: *** gpu fault: ttbr0=0000000100000000 iova=0000000100200000 dir=WRITE type=TRANSLATION source=CCU (0,0,0,0)
+ SUBSYSTEM=platform
+ DEVICE=+platform:2c00000.gpu
+3,7,180001000,-;msm_dpu ae01000.display-controller: [drm:a6xx_irq] *ERROR* gpu fault ring 0 fence 1234 status 00800005
+3,8,180100000,-;msm_dpu ae01000.display-controller: [drm:recover_worker] *ERROR* 6.4.0.1: hangcheck recover!
+3,9,180100100,-;msm_dpu ae01000.display-controller: [drm:recover_worker] *ERROR* 6.4.0.1: offending task: testgl (/usr/bin/testgl --demo)
+6,10,181000000,-;systemd-journald[300]: Successfully sent stream file descriptor to service manager.
+3,11,190000000,-;qcom_q6v5_pas 4080000.remoteproc: fatal error received: synthetic err_qdi.c:1234:EF:wlan
+6,12,190000100,-;remoteproc remoteproc0: crash detected in 4080000.remoteproc: type fatal error

@@ -1,0 +1,1277 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""omamobile-crash: keep the evidence of kernel, GPU and firmware crashes, including
+the ones that end in an instant hard reset (RAM and page cache lost).
+
+  omamobile-crash watch [--until-eof]   daemon (omamobile-crash-watch.service):
+        follows /dev/kmsg, keeps lines matching KMSG_MATCH (fsync'd file + pstore pmsg),
+        samples GPU/thermal/battery telemetry every TELEMETRY_INTERVAL s into a RAM ring
+        and pmsg, flushes it to disk every TELEMETRY_FLUSH s and at once on a fault
+        (KMSG_EVENT), and saves pending GPU devcoredumps when a fault line arrives.
+  omamobile-crash devcoredump [devcdN|--all]   save one (or every) pending devcoredump
+        with its context, then free it (udev: omamobile-crash-devcoredump@.service).
+  omamobile-crash boot        at boot: how did the previous boot end? -> boots.tsv
+  omamobile-crash shutdown    at a clean shutdown: mark this boot as ended cleanly
+  omamobile-crash status      what is kept, and the last boots
+  omamobile-crash config      print the effective configuration
+
+Configuration: /usr/share/omamobile-crash-forensics/defaults.conf, then the profiles
+matching the device tree's compatible strings (profiles/<compatible>.conf, SoC first,
+board last), then /usr/lib/omamobile/crash-forensics.d/*.conf (device packages), then
+/etc/omamobile/crash-forensics.conf. OMAMOBILE_CRASH_CONF names one more file, read
+first (to move paths) and last (to win); tests use it. Standard library only.
+"""
+import errno
+import fcntl
+import glob
+import gzip
+import hashlib
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+
+SHARE = os.environ.get("OMAMOBILE_CRASH_SHARE", "/usr/share/omamobile-crash-forensics")
+VERSION_FILE = os.path.join(SHARE, "version")
+TSV_HEADER = ("# epoch uptime gpu_mhz gpu_pm gpu_on_pct gpu_mC cpu_mC max_mC max_zone "
+              "bat_mV bat_mA bat_pct mem_avail_MB load1 rproc")
+BOOTS_HEADER = ("# boot_start\tboot_id\tprev_boot_id\tprev_end\tprev_uptime_s\tprev_uptime_src\t"
+                "reset_regs\tpstore\tprev_gpu_events\tprev_devcoredumps\tprev_last_event\t"
+                "prev_last_journal\tprev_last_console")
+
+
+# ---------------------------------------------------------------- configuration
+
+def parse_conf(path, cfg):
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([A-Z][A-Z0-9_]*)(\+?=)(.*)$", line)
+        if not m:
+            continue
+        key, op, val = m.group(1), m.group(2), m.group(3).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+            val = val[1:-1]
+        cfg[key] = cfg.get(key, "") + val if op == "+=" else val
+    return True
+
+
+def load_config():
+    cfg = {}
+    extra = os.environ.get("OMAMOBILE_CRASH_CONF")
+    parse_conf(os.path.join(SHARE, "defaults.conf"), cfg)
+    if extra:
+        parse_conf(extra, cfg)
+    loaded = [os.path.join(SHARE, "defaults.conf")]
+    compat = []
+    try:
+        with open(cfg.get("DT_COMPATIBLE", "/proc/device-tree/compatible"), "rb") as f:
+            compat = [c.decode(errors="replace") for c in f.read().split(b"\0") if c]
+    except OSError:
+        pass
+    # most generic (SoC) first, the board last, so the board wins
+    for c in reversed(compat):
+        p = os.path.join(cfg.get("PROFILE_DIR", os.path.join(SHARE, "profiles")), c + ".conf")
+        if parse_conf(p, cfg):
+            loaded.append(p)
+    for p in sorted(glob.glob(os.path.join(cfg.get("CONF_D", "/usr/lib/omamobile/crash-forensics.d"), "*.conf"))):
+        if parse_conf(p, cfg):
+            loaded.append(p)
+    if parse_conf(cfg.get("ETC_CONF", "/etc/omamobile/crash-forensics.conf"), cfg):
+        loaded.append(cfg.get("ETC_CONF", "/etc/omamobile/crash-forensics.conf"))
+    if extra and parse_conf(extra, cfg):
+        loaded.append(extra)
+    cfg["_LOADED"] = " ".join(loaded)
+    cfg["_COMPATIBLE"] = " ".join(compat)
+    return cfg
+
+
+def cint(cfg, key, default):
+    try:
+        return int(float(cfg.get(key, default)))
+    except ValueError:
+        return default
+
+
+def cregex(cfg, key):
+    v = cfg.get(key, "")
+    return re.compile(v, re.I) if v else None
+
+
+# ---------------------------------------------------------------- small helpers
+
+def rd(path, limit=4096):
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode(errors="replace").strip()
+    except OSError:
+        return None
+
+
+def rdi(path):
+    v = rd(path, 64)
+    try:
+        return int(v.split()[0])
+    except (AttributeError, ValueError, IndexError):
+        return None
+
+
+def boot_id(cfg):
+    return (rd(cfg.get("BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id")) or "unknown").replace("-", "")
+
+
+def uptime(cfg):
+    v = rd(cfg.get("UPTIME_FILE", "/proc/uptime"), 64)
+    try:
+        return float(v.split()[0])
+    except (AttributeError, ValueError, IndexError):
+        return 0.0
+
+
+def now_ts():
+    return time.strftime("%Y%m%dT%H%M%S")
+
+
+def clean_field(s, n=160):
+    s = (s or "").replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+    return (s[:n] if s else "-")
+
+
+def fsync_append(path, text, do_fsync=True):
+    with open(path, "a") as f:
+        f.write(text)
+        f.flush()
+        if do_fsync:
+            os.fsync(f.fileno())
+
+
+def fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def rotate(path, max_bytes, keep):
+    """path -> path.1 -> ... path.<keep> once path is over max_bytes."""
+    try:
+        if os.path.getsize(path) < max_bytes:
+            return
+    except OSError:
+        return
+    for i in range(keep, 0, -1):
+        src = path if i == 1 else "%s.%d" % (path, i - 1)
+        if os.path.exists(src):
+            os.replace(src, "%s.%d" % (path, i))
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+REDACT = re.compile(r"((?:androidboot\.)?(?:serialno|serial|wifimacaddr|btmacaddr|macaddr|mac_addr|"
+                    r"imei\d?|meid|cdt_serial|bootloader_serial|ufs\.serial|vbmeta\.digest)=)\S+", re.I)
+
+
+def redact_cmdline(s):
+    return REDACT.sub(r"\1<redacted>", s or "")
+
+
+ENV_SAFE = re.compile(r"^(FD_[A-Z0-9_]+|MESA_[A-Z0-9_]+|GALLIUM_[A-Z0-9_]+|LIBGL_[A-Z0-9_]+|GBM_[A-Z0-9_]+|"
+                      r"EGL_[A-Z0-9_]+|VK_[A-Z0-9_]+|TU_[A-Z0-9_]+|IR3_[A-Z0-9_]+|__GL[A-Z0-9_]*|DRI_[A-Z0-9_]+|"
+                      r"WLR_[A-Z0-9_]+|AQ_[A-Z0-9_]+|HYPRLAND_[A-Z0-9_]+|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|"
+                      r"WAYLAND_DISPLAY|QT_QUICK_BACKEND|QT_QPA_PLATFORM|QSG_[A-Z0-9_]+|ELECTRON_OZONE_PLATFORM_HINT|"
+                      r"OZONE_PLATFORM|T3_APP_NOGPU|LIBCAMERA_[A-Z0-9_]+)$")
+
+
+def safe_environ(pid, proc="/proc"):
+    """Only graphics/session variables: never the whole environment (tokens live there)."""
+    try:
+        with open("%s/%s/environ" % (proc, pid), "rb") as f:
+            data = f.read(1 << 20)
+    except OSError:
+        return None
+    out = []
+    for item in data.split(b"\0"):
+        k, _, v = item.decode(errors="replace").partition("=")
+        if ENV_SAFE.match(k):
+            out.append("%s=%s" % (k, v[:200]))
+    return sorted(out)
+
+
+def proc_comm(pid, proc="/proc"):
+    return rd("%s/%s/comm" % (proc, pid), 64) or "?"
+
+
+def dri_holders(proc="/proc"):
+    """[(pid, comm, exe, [dri nodes])]: who has the GPU/KMS nodes open."""
+    res = []
+    for d in glob.glob(proc + "/[0-9]*"):
+        pid = os.path.basename(d)
+        nodes = set()
+        try:
+            for fd in os.listdir(d + "/fd"):
+                try:
+                    t = os.readlink("%s/fd/%s" % (d, fd))
+                except OSError:
+                    continue
+                if t.startswith("/dev/dri/"):
+                    nodes.add(t[len("/dev/dri/"):])
+        except OSError:
+            continue
+        if nodes:
+            try:
+                exe = os.readlink(d + "/exe")
+            except OSError:
+                exe = "?"
+            res.append((pid, proc_comm(pid, proc), exe, sorted(nodes)))
+    return sorted(res, key=lambda r: int(r[0]))
+
+
+def kmsg_tail(cfg, n):
+    """Last n kernel records, read non-blocking from the start of the ring."""
+    path = cfg.get("KMSG", "/dev/kmsg")
+    out = deque(maxlen=n)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        return ["(cannot open %s: %s)" % (path, e)]
+    buf = b""
+    try:
+        while True:
+            try:
+                chunk = os.read(fd, 8192)
+            except BlockingIOError:
+                break
+            except BrokenPipeError:
+                continue
+            except OSError as e:
+                if e.errno == errno.EPIPE:
+                    continue
+                break
+            if not chunk:
+                break
+            buf += chunk
+            *lines, buf = buf.split(b"\n")
+            for ln in lines:
+                rec = parse_kmsg(ln)
+                if rec:
+                    out.append(format_rec(rec))
+    finally:
+        os.close(fd)
+    return list(out)
+
+
+def parse_kmsg(line):
+    """'prio,seq,usec,flags;message' -> (seq, usec, level, message); None for continuation lines."""
+    if isinstance(line, bytes):
+        line = line.decode(errors="replace")
+    if not line or line[0] == " ":
+        return None
+    head, sep, msg = line.partition(";")
+    if not sep:
+        return None
+    f = head.split(",")
+    try:
+        prio, seq, usec = int(f[0]), int(f[1]), int(f[2])
+    except (ValueError, IndexError):
+        return None
+    return seq, usec, prio & 7, msg.replace("\\x0a", " ")
+
+
+def format_rec(rec):
+    seq, usec, lvl, msg = rec
+    return "[%5d.%06d] <%d> %s" % (usec // 1000000, usec % 1000000, lvl, msg)
+
+
+# ---------------------------------------------------------------- pstore pmsg (RAM that survives a reset)
+
+class Pmsg:
+    """Writes to /dev/pmsg0 land in the ramoops region, which survives a warm or PS_HOLD
+    reset on phones whose DDR keeps its content; the next boot reads them back as
+    pmsg-ramoops-0. A memcpy, no disk: the one channel that beats a 10 ms reset."""
+
+    def __init__(self, cfg):
+        self.fd = None
+        path = cfg.get("PMSG", "/dev/pmsg0")
+        if cfg.get("PMSG_ENABLE", "1") != "1" or not path:
+            return
+        try:
+            self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
+        except OSError:
+            self.fd = None
+
+    def write(self, text):
+        if self.fd is None:
+            return
+        try:
+            os.write(self.fd, text.encode(errors="replace"))
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- telemetry
+
+class Telemetry:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.root = cfg.get("SYSFS", "/sys")
+        self.last_discover = -1e9
+        self.prev_active = None
+        self.devfreq = None
+        self.gpu_dev = None
+        self.zones = []
+        self.bat = None
+        self.rprocs = []
+        self.discover()
+
+    def discover(self):
+        c, r = self.cfg, self.root
+        self.last_discover = time.monotonic()
+        gd = c.get("GPU_DEVICE", "")
+        self.gpu_dev = gd if gd and os.path.isdir(gd) else None
+        df = sorted(glob.glob(c.get("GPU_DEVFREQ", r + "/class/devfreq/*gpu*")))
+        self.devfreq = df[0] if df else None
+        if not self.gpu_dev and self.devfreq and os.path.isdir(self.devfreq + "/device"):
+            self.gpu_dev = os.path.realpath(self.devfreq + "/device")
+        gre, cre = cregex(c, "THERMAL_GPU"), cregex(c, "THERMAL_CPU")
+        sel = cregex(c, "THERMAL_MATCH")
+        zones = []
+        for z in sorted(glob.glob(r + "/class/thermal/thermal_zone*")):
+            t = rd(z + "/type", 64) or ""
+            if sel and not sel.search(t):
+                continue
+            kind = "gpu" if gre and gre.search(t) else "cpu" if cre and cre.search(t) else "other"
+            zones.append((z + "/temp", t, kind))
+        self.zones = zones[: cint(c, "THERMAL_MAX_ZONES", 24)]
+        self.bat = None
+        for d in sorted(glob.glob(r + "/class/power_supply/*")):
+            if rd(d + "/type", 32) == "Battery":
+                self.bat = d
+                break
+        self.rprocs = []
+        for d in sorted(glob.glob(r + "/class/remoteproc/remoteproc*")):
+            name = rd(d + "/name", 64) or os.path.basename(d)
+            name = re.sub(r"[^A-Za-z0-9_.-]", "", name.split()[0] if name.split() else name)[:24]
+            self.rprocs.append((name, d + "/state"))
+
+    def sample(self):
+        c = self.cfg
+        if (not self.devfreq or not self.bat) and time.monotonic() - self.last_discover > 30:
+            self.discover()
+        up = uptime(c)
+        mhz = pm = on = "-"
+        if self.devfreq:
+            f = rdi(self.devfreq + "/cur_freq")
+            mhz = str(f // 1000000) if f is not None else "-"
+        if self.gpu_dev:
+            st = rd(self.gpu_dev + "/power/runtime_status", 32) or "-"
+            pm = {"active": "A", "suspended": "S", "suspending": "s", "resuming": "r",
+                  "unsupported": "U", "error": "E"}.get(st, "?")
+            act = rdi(self.gpu_dev + "/power/runtime_active_time")
+            if act is not None and self.prev_active is not None and up > self.prev_active[1]:
+                pct = 100.0 * (act - self.prev_active[0]) / ((up - self.prev_active[1]) * 1000.0)
+                on = "%d" % max(0, min(100, round(pct)))
+            if act is not None:
+                self.prev_active = (act, up)
+        gmax = cmax = amax = None
+        aname = "-"
+        for path, name, kind in self.zones:
+            t = rdi(path)
+            if t is None:
+                continue
+            if kind == "gpu" and (gmax is None or t > gmax):
+                gmax = t
+            if kind == "cpu" and (cmax is None or t > cmax):
+                cmax = t
+            if amax is None or t > amax:
+                amax, aname = t, name
+        bv = bi = cap = None
+        if self.bat:
+            bv, bi, cap = rdi(self.bat + "/voltage_now"), rdi(self.bat + "/current_now"), rdi(self.bat + "/capacity")
+        mem = "-"
+        mi = rd(c.get("MEMINFO", "/proc/meminfo"), 512) or ""
+        m = re.search(r"MemAvailable:\s+(\d+)", mi)
+        if m:
+            mem = str(int(m.group(1)) // 1024)
+        la = (rd(c.get("LOADAVG", "/proc/loadavg"), 64) or "-").split()[0]
+        rp = ",".join("%s:%s" % (n, (rd(p, 32) or "?")[:3]) for n, p in self.rprocs) or "-"
+
+        def s(v, div=1):
+            return "-" if v is None else str(int(v / div))
+        return "%d %.1f %s %s %s %s %s %s %s %s %s %s %s %s %s" % (
+            int(time.time()), up, mhz, pm, on, s(gmax), s(cmax), s(amax), aname[:24] or "-",
+            s(bv, 1000), s(bi, 1000), s(cap), mem, la, rp)
+
+    def snapshot(self):
+        """Fuller state for a fault context file (still nothing that wakes the GPU)."""
+        out = []
+        if self.devfreq:
+            for k in ("cur_freq", "min_freq", "max_freq", "governor", "available_frequencies"):
+                out.append("devfreq.%s=%s" % (k, rd(self.devfreq + "/" + k, 512)))
+        if self.gpu_dev:
+            out.append("gpu.device=%s" % self.gpu_dev)
+            for k in ("runtime_status", "runtime_active_time", "runtime_suspended_time", "control"):
+                out.append("gpu.power.%s=%s" % (k, rd(self.gpu_dev + "/power/" + k, 64)))
+        for path, name, kind in self.zones:
+            out.append("thermal.%s=%s" % (name, rd(path, 32)))
+        if self.bat:
+            for k in ("status", "capacity", "voltage_now", "current_now", "temp"):
+                out.append("battery.%s=%s" % (k, rd(self.bat + "/" + k, 64)))
+        for n, p in self.rprocs:
+            out.append("remoteproc.%s=%s" % (n, rd(p, 32)))
+        return out
+
+
+# ---------------------------------------------------------------- devcoredump capture
+
+_capture_lock = threading.Lock()
+
+
+def devcd_list(cfg):
+    return sorted(glob.glob(os.path.join(cfg.get("DEVCD_DIR", "/sys/class/devcoredump"), "devcd*")),
+                  key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0))
+
+
+def devcd_identity(path):
+    failing = os.path.realpath(path + "/failing_device") if os.path.exists(path + "/failing_device") else ""
+    drv = ""
+    if failing and os.path.exists(failing + "/driver"):
+        drv = os.path.basename(os.path.realpath(failing + "/driver"))
+    return failing, drv
+
+
+def prune_dir_entries(parent, keep):
+    try:
+        ents = sorted(e for e in os.listdir(parent) if not e.startswith("."))
+    except OSError:
+        return
+    for e in ents[: max(0, len(ents) - keep)]:
+        shutil.rmtree(os.path.join(parent, e), ignore_errors=True)
+
+
+def dir_size(path):
+    total = 0
+    for dp, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def enforce_total(cfg):
+    """Oldest devcoredumps go first, then the oldest per-boot records, until under TOTAL_MAX_MB."""
+    state = cfg["STATE_DIR"]
+    cap = cint(cfg, "TOTAL_MAX_MB", 256) << 20
+    for sub in ("gpu", "boots", "telemetry"):
+        while dir_size(state) > cap:
+            p = os.path.join(state, sub)
+            try:
+                ents = sorted(e for e in os.listdir(p) if not e.startswith("."))
+            except OSError:
+                break
+            if len(ents) <= 1:
+                break
+            victim = os.path.join(p, ents[0])
+            if os.path.isdir(victim):
+                shutil.rmtree(victim, ignore_errors=True)
+            else:
+                os.unlink(victim)
+
+
+def static_context(cfg):
+    """Versions and settings that do not change within a boot: cached in RUN_DIR (tmpfs)."""
+    cache = os.path.join(cfg["RUN_DIR"], "context-static.txt")
+    try:
+        with open(cache) as f:
+            return f.read()
+    except OSError:
+        pass
+    out = ["omamobile-crash-forensics=%s" % (rd(VERSION_FILE, 64) or "?"),
+           "kernel=%s" % (rd(cfg.get("PROC_VERSION", "/proc/version"), 512) or "?"),
+           "cmdline=%s" % redact_cmdline(rd(cfg.get("CMDLINE", "/proc/cmdline"), 4096) or "?"),
+           "compatible=%s" % cfg.get("_COMPATIBLE", ""),
+           "os=%s" % " ".join(l for l in (rd("/etc/os-release", 4096) or "").splitlines()
+                              if l.startswith(("ID=", "VERSION_ID=", "BUILD_ID=", "IMAGE_VERSION=")))]
+    pk = cfg.get("PACKAGES", "").split()
+    if pk and shutil.which("pacman"):
+        try:
+            r = subprocess.run(["pacman", "-Q"] + pk, capture_output=True, text=True, timeout=20)
+            out += ["pkg %s" % l for l in r.stdout.splitlines()]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for d in cfg.get("MODULE_PARAM_DIRS", "").split():
+        for p in sorted(glob.glob(d + "/*")):
+            out.append("param %s=%s" % (p, rd(p, 128)))
+    for f in sorted(glob.glob("/usr/lib/environment.d/*.conf") + glob.glob("/etc/environment.d/*.conf")):
+        for l in (rd(f, 8192) or "").splitlines():
+            k = l.split("=", 1)[0].strip()
+            if ENV_SAFE.match(k):
+                out.append("environment.d %s: %s" % (f, l.strip()))
+    text = "\n".join(out) + "\n"
+    try:
+        os.makedirs(cfg["RUN_DIR"], exist_ok=True)
+        with open(cache, "w") as f:
+            f.write(text)
+    except OSError:
+        pass
+    return text
+
+
+def write_context(cfg, outdir, trigger, telemetry=None, tel_rows=None):
+    c = ["# omamobile-crash context, written %s (trigger: %s)" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), trigger),
+         "boot_id=%s uptime=%.1f" % (boot_id(cfg), uptime(cfg)), "", "## static", static_context(cfg).rstrip(), ""]
+    proc = cfg.get("PROC", "/proc")
+    c.append("## processes holding /dev/dri (pid comm exe nodes) and their graphics environment")
+    holders = dri_holders(proc)
+    seen = set()
+    for pid, comm, exe, nodes in holders:
+        c.append("%s %s %s %s" % (pid, comm, exe, ",".join(nodes)))
+        env = safe_environ(pid, proc)
+        if env:
+            c += ["    " + e for e in env]
+        seen.add(comm)
+    sess = cregex(cfg, "SESSION_PROCS")
+    if sess:
+        for d in glob.glob(proc + "/[0-9]*"):
+            pid = os.path.basename(d)
+            comm = proc_comm(pid, proc)
+            if sess.search(comm) and comm not in seen:
+                c.append("%s %s (session, no /dev/dri)" % (pid, comm))
+                c += ["    " + e for e in (safe_environ(pid, proc) or [])]
+                seen.add(comm)
+    c.append("")
+    tel = telemetry or Telemetry(cfg)
+    c.append("## device state now")
+    c += tel.snapshot()
+    rows = list(tel_rows or [])
+    if rows:
+        c += ["", "## telemetry, last %d samples" % len(rows), TSV_HEADER] + rows
+    c += ["", "## last %s kernel lines" % cfg.get("CONTEXT_KMSG_LINES", "200")]
+    c += kmsg_tail(cfg, cint(cfg, "CONTEXT_KMSG_LINES", 200))
+    path = os.path.join(outdir, "context.txt")
+    with open(path, "w") as f:
+        f.write("\n".join(c) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def capture_devcd(cfg, path, trigger, telemetry=None, tel_rows=None, pmsg=None):
+    """Save one devcoredump (streamed, fsync'd as it goes), then its context, then free it.
+    Returns the output dir, or None if it was not ours or already taken."""
+    name = os.path.basename(path)
+    run = cfg["RUN_DIR"]
+    os.makedirs(run, exist_ok=True)
+    bid = boot_id(cfg)[:8]
+    with _capture_lock:
+        lockf = open(os.path.join(run, "devcd.lock"), "w")
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX)
+            done = os.path.join(run, "done-%s" % name)
+            if os.path.exists(done) or not os.path.exists(path + "/data"):
+                return None
+            failing, drv = devcd_identity(path)
+            ident = "%s %s" % (drv, failing)
+            want = cregex(cfg, "DEVCD_MATCH")
+            events = os.path.join(cfg["STATE_DIR"], "events.log")
+            if want and not want.search(ident):
+                fsync_append(events, "%s boot=%s up=%.1f devcoredump %s from %s (driver %s): not kept (DEVCD_MATCH)\n"
+                             % (time.strftime("%Y-%m-%dT%H:%M:%S"), bid, uptime(cfg), name, failing or "?", drv or "?"))
+                open(done, "w").close()
+                return None
+            gdir = os.path.join(cfg["STATE_DIR"], "gpu")
+            outdir = os.path.join(gdir, "%s-%s-%s" % (now_ts(), bid, name))
+            os.makedirs(outdir, exist_ok=True)
+            cap = cint(cfg, "DEVCD_MAX_MB", 64) << 20
+            h = hashlib.sha256()
+            n = 0
+            truncated = False
+            t0 = time.monotonic()
+            with open(path + "/data", "rb", buffering=0) as src, \
+                    open(os.path.join(outdir, "devcoredump.gz"), "wb") as raw:
+                gz = gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0)
+                since_sync = 0
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    if n + len(chunk) > cap:
+                        chunk = chunk[: cap - n]
+                        truncated = True
+                    gz.write(chunk)
+                    h.update(chunk)
+                    n += len(chunk)
+                    since_sync += len(chunk)
+                    if since_sync >= (1 << 20):   # the header and registers come first: keep them even if we die
+                        gz.flush()
+                        raw.flush()
+                        os.fsync(raw.fileno())
+                        since_sync = 0
+                    if truncated:
+                        break
+                gz.close()
+                raw.flush()
+                os.fsync(raw.fileno())
+            secs = time.monotonic() - t0
+            freed = "no"
+            if cfg.get("DEVCD_FREE", "1") == "1":
+                try:
+                    with open(path + "/data", "w") as f:   # any write frees it, so the next fault can dump
+                        f.write("1")
+                    freed = "yes"
+                except OSError as e:
+                    freed = "error: %s" % e
+            meta = ["devcd=%s" % name, "trigger=%s" % trigger, "failing_device=%s" % failing,
+                    "driver=%s" % drv, "bytes=%d" % n, "truncated=%s" % ("yes" if truncated else "no"),
+                    "sha256=%s" % h.hexdigest(), "read_seconds=%.2f" % secs, "freed=%s" % freed,
+                    "boot_id=%s" % boot_id(cfg), "uptime=%.1f" % uptime(cfg),
+                    "saved=%s" % time.strftime("%Y-%m-%dT%H:%M:%S%z")]
+            with open(os.path.join(outdir, "meta.txt"), "w") as f:
+                f.write("\n".join(meta) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            if pmsg:
+                pmsg.write("E %.1f devcoredump %s %s %d bytes -> %s\n" % (uptime(cfg), name, drv, n, outdir))
+            open(done, "w").close()
+            fsync_dir(outdir)
+            fsync_dir(gdir)
+            fsync_append(events, "%s boot=%s up=%.1f devcoredump %s from %s (driver %s) %d bytes%s -> %s\n"
+                         % (time.strftime("%Y-%m-%dT%H:%M:%S"), bid, uptime(cfg), name, failing or "?", drv or "?",
+                            n, " TRUNCATED" if truncated else "", outdir))
+        finally:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+            lockf.close()
+    # context after the dump and after freeing it: it is slower (process scan, kmsg read)
+    try:
+        write_context(cfg, outdir, trigger, telemetry, tel_rows)
+    except OSError as e:
+        log("context for %s failed: %s" % (name, e))
+    prune_dir_entries(os.path.join(cfg["STATE_DIR"], "gpu"), cint(cfg, "DEVCD_KEEP", 20))
+    enforce_total(cfg)
+    log("saved %s (%s, %d bytes) to %s" % (name, drv or "?", n, outdir))
+    return outdir
+
+
+def cmd_devcoredump(cfg, args):
+    os.makedirs(os.path.join(cfg["STATE_DIR"], "gpu"), exist_ok=True)
+    targets = devcd_list(cfg) if (not args or args[0] == "--all") else \
+        [os.path.join(cfg.get("DEVCD_DIR", "/sys/class/devcoredump"), a) for a in args]
+    for t in targets:
+        try:
+            capture_devcd(cfg, t, "udev" if args and args[0] != "--all" else "scan", pmsg=Pmsg(cfg))
+        except OSError as e:
+            log("%s: %s" % (t, e))
+    return 0
+
+
+# ---------------------------------------------------------------- the watcher
+
+class Watcher:
+    def __init__(self, cfg, until_eof=False):
+        self.cfg = cfg
+        self.until_eof = until_eof
+        self.state = cfg["STATE_DIR"]
+        self.rundir = cfg["RUN_DIR"]
+        for d in (self.state, self.rundir, os.path.join(self.state, "telemetry"), os.path.join(self.state, "gpu")):
+            os.makedirs(d, exist_ok=True)
+        self.bid = boot_id(cfg)
+        self.match = cregex(cfg, "KMSG_MATCH")
+        self.event = cregex(cfg, "KMSG_EVENT")
+        self.gpu_event = cregex(cfg, "GPU_EVENT")
+        self.ignore = cregex(cfg, "KMSG_IGNORE")
+        self.kmsg_log = os.path.join(self.state, "kmsg.log")
+        self.events_log = os.path.join(self.state, "events.log")
+        self.tel_path = os.path.join(self.state, "telemetry", "%s-%s.tsv" % (self.boot_start_ts(), self.bid[:8]))
+        self.interval = max(0.2, float(cfg.get("TELEMETRY_INTERVAL", "1")))
+        self.flush_every = max(1.0, float(cfg.get("TELEMETRY_FLUSH", "60")))
+        self.idle_interval = max(self.interval, float(cfg.get("TELEMETRY_IDLE_INTERVAL", "5")))
+        self.telemetry_on = cfg.get("TELEMETRY_ENABLE", "1") == "1"
+        self.cost_mark = (time.monotonic(), sum(os.times()[:2]))
+        self.ring = deque(maxlen=max(10, cint(cfg, "TELEMETRY_RING", 600)))
+        self.unflushed = 0
+        self.rate_max = cint(cfg, "KMSG_RATE_MAX", 60)
+        self.rate_win = float(cfg.get("KMSG_RATE_WINDOW", "10"))
+        self.rate_start = 0.0
+        self.rate_n = 0
+        self.suppressed = 0
+        self.pmsg = Pmsg(cfg)
+        self.tel = Telemetry(cfg) if self.telemetry_on else None
+        self.seq_file = os.path.join(self.rundir, "kmsg.seq")
+        self.last_seq = -1
+        s = rd(self.seq_file, 64)
+        if s and s.split()[0] == self.bid:
+            try:
+                self.last_seq = int(s.split()[1])
+            except (IndexError, ValueError):
+                pass
+        self.pending = []
+        self.pending_events = []
+        self.last_sync = 0.0
+        self.fsync_interval = max(0.25, float(cfg.get("FSYNC_INTERVAL", "1")))
+        self.stop = False
+        self.devcd_thread = None
+        self.counts = {"matched": 0, "events": 0, "gpu": 0}
+
+    def boot_start_ts(self):
+        bt = None
+        for l in (rd(self.cfg.get("PROC_STAT", "/proc/stat"), 1 << 16) or "").splitlines():
+            if l.startswith("btime "):
+                bt = int(l.split()[1])
+        return time.strftime("%Y%m%dT%H%M%S", time.localtime(bt if bt else time.time() - uptime(self.cfg)))
+
+    # --- kmsg
+    def open_kmsg(self):
+        path = self.cfg.get("KMSG", "/dev/kmsg")
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        self.kmsg_is_dev = not os.path.isfile(path)
+        return fd
+
+    def handle_lines(self, lines):
+        """Matched lines go to pmsg at once (RAM that survives a reset), and to the disk
+        logs in batches: maybe_sync() writes and fsyncs at most every FSYNC_INTERVAL s,
+        or within 0.25 s for a fault event. A fault storm must not become an fsync storm."""
+        gpu = False
+        now = time.monotonic()
+        for ln in lines:
+            rec = parse_kmsg(ln)
+            if not rec:
+                continue
+            seq, usec, lvl, msg = rec
+            if seq <= self.last_seq:
+                continue
+            self.last_seq = seq
+            if not self.match or not self.match.search(msg):
+                continue
+            if self.ignore and self.ignore.search(msg):
+                continue
+            is_event = bool(self.event and self.event.search(msg))
+            if now - self.rate_start > self.rate_win:
+                if self.suppressed:
+                    self.pending.append("[%s] omamobile-crash: %d matching lines suppressed (limit %d per %gs)"
+                                        % (time.strftime("%H:%M:%S"), self.suppressed, self.rate_max, self.rate_win))
+                self.rate_start, self.rate_n, self.suppressed = now, 0, 0
+            self.rate_n += 1
+            # fault events get twice the allowance, so a storm of plain lines cannot hide them
+            if self.rate_n > (2 * self.rate_max if is_event else self.rate_max):
+                self.suppressed += 1
+                continue
+            line = format_rec(rec)
+            self.pmsg.write("K %s\n" % line)       # RAM first: survives the reset even if the disk write does not
+            self.pending.append(line)
+            self.counts["matched"] += 1
+            if is_event:
+                self.counts["events"] += 1
+                self.pending_events.append(line)
+                if self.gpu_event and self.gpu_event.search(msg):
+                    gpu = True
+                    self.counts["gpu"] += 1
+        if gpu:
+            self.kick_devcd("kmsg")
+        self.maybe_sync()
+
+    def maybe_sync(self, force=False):
+        if not self.pending and not self.pending_events:
+            return
+        now = time.monotonic()
+        wait = 0.25 if self.pending_events else self.fsync_interval
+        if not force and now - self.last_sync < wait:
+            return
+        self.last_sync = now
+        if self.pending:
+            rotate(self.kmsg_log, cint(self.cfg, "KMSG_LOG_MAX_KB", 1024) << 10, cint(self.cfg, "KMSG_LOG_KEEP", 3))
+            fsync_append(self.kmsg_log, "".join("%s %s\n" % (self.bid[:8], w) for w in self.pending))
+            self.pending = []
+        if self.pending_events:
+            rotate(self.events_log, cint(self.cfg, "EVENTS_LOG_MAX_KB", 512) << 10, 2)
+            fsync_append(self.events_log, "".join(
+                "%s boot=%s up=%.1f %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), self.bid[:8], uptime(self.cfg), w)
+                for w in self.pending_events))
+            self.pending_events = []
+            self.flush_telemetry()
+        try:
+            with open(self.seq_file, "w") as f:
+                f.write("%s %d\n" % (self.bid, self.last_seq))
+        except OSError:
+            pass
+
+    def kick_devcd(self, trigger):
+        if self.cfg.get("DEVCD_CAPTURE", "1") != "1":
+            return
+        if self.devcd_thread and self.devcd_thread.is_alive():
+            return
+        rows = list(self.ring)[-cint(self.cfg, "CONTEXT_TELEMETRY_ROWS", 120):]
+
+        def work():
+            # the fault devcoredump appears while the fault handler runs; give it a moment
+            deadline = time.monotonic() + float(self.cfg.get("DEVCD_WAIT", "3"))
+            while True:
+                found = devcd_list(self.cfg)
+                for p in found:
+                    try:
+                        capture_devcd(self.cfg, p, trigger, self.tel, rows, self.pmsg)
+                    except OSError as e:
+                        log("devcoredump %s: %s" % (p, e))
+                if found or time.monotonic() > deadline:
+                    break
+                time.sleep(0.2)
+        self.devcd_thread = threading.Thread(target=work, daemon=True)
+        self.devcd_thread.start()
+
+    # --- telemetry
+    def tick(self):
+        if not self.tel:
+            return
+        row = self.tel.sample()
+        self.ring.append(row)
+        self.unflushed += 1
+        self.pmsg.write("T %s\n" % row)
+
+    def record_cost(self):
+        """The watcher's own CPU use since the last flush, for `omamobile-crash status`."""
+        now, cpu = time.monotonic(), sum(os.times()[:2])
+        wall = now - self.cost_mark[0]
+        if wall < 30:
+            return
+        pct = 100.0 * (cpu - self.cost_mark[1]) / wall
+        self.cost_mark = (now, cpu)
+        try:
+            with open(os.path.join(self.rundir, "watch-cost.txt"), "w") as f:
+                f.write("%s cpu %.3f%% of one core over %.0f s, rss %s kB\n" % (
+                    time.strftime("%Y-%m-%dT%H:%M:%S"), pct, wall,
+                    (re.search(r"VmRSS:\s+(\d+)", rd("/proc/self/status", 4096) or "") or [None, "?"])[1]))
+        except OSError:
+            pass
+
+    def flush_telemetry(self, force=False):
+        self.record_cost()
+        if not self.tel or not self.unflushed:
+            return
+        rows = list(self.ring)[-self.unflushed:]
+        self.unflushed = 0
+        new = not os.path.exists(self.tel_path)
+        rotate(self.tel_path, cint(self.cfg, "TELEMETRY_FILE_MAX_KB", 4096) << 10, 1)
+        fsync_append(self.tel_path, (TSV_HEADER + "\n" if new or not os.path.exists(self.tel_path) else "")
+                     + "".join(r + "\n" for r in rows))
+        if new:
+            prune_dir_entries(os.path.join(self.state, "telemetry"), cint(self.cfg, "TELEMETRY_KEEP_FILES", 20))
+
+    def startup(self):
+        self.pmsg.write("B %s start %s uptime %.1f omamobile-crash %s\n"
+                        % (self.bid[:8], time.strftime("%Y-%m-%dT%H:%M:%S%z"), uptime(self.cfg),
+                           rd(VERSION_FILE, 64) or "?"))
+        for kv in self.cfg.get("SET_PARAMS", "").split():
+            p, _, v = kv.partition("=")
+            try:
+                with open(p, "w") as f:
+                    f.write(v)
+                log("set %s=%s" % (p, v))
+            except OSError as e:
+                log("cannot set %s: %s" % (p, e))
+        threading.Thread(target=static_context, args=(self.cfg,), daemon=True).start()
+        if devcd_list(self.cfg):
+            self.kick_devcd("startup")
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *_: setattr(self, "stop", True))
+        signal.signal(signal.SIGINT, lambda *_: setattr(self, "stop", True))
+        self.startup()
+        fd = self.open_kmsg()
+        buf = b""
+        next_tick = time.monotonic()
+        last_flush = time.monotonic()
+        last_scan = time.monotonic()
+        log("watching %s (boot %s, %d telemetry zones, pmsg %s)"
+            % (self.cfg.get("KMSG"), self.bid[:8], len(self.tel.zones) if self.tel else 0,
+               "on" if self.pmsg.fd is not None else "off"))
+        try:
+            while not self.stop:
+                timeout = max(0.0, next_tick - time.monotonic())
+                if self.pending or self.pending_events:
+                    timeout = min(timeout, 0.25)
+                if self.kmsg_is_dev:
+                    r, _, _ = select.select([fd], [], [], timeout)
+                else:
+                    r = [fd]
+                if r:
+                    lines = []
+                    eof = False
+                    while True:      # drain everything that is there, then one write + fsync
+                        try:
+                            chunk = os.read(fd, 8192)
+                        except BlockingIOError:
+                            break
+                        except BrokenPipeError:
+                            lines.append(b"")   # records overwritten before we read them
+                            continue
+                        if not chunk:
+                            eof = True
+                            break
+                        buf += chunk
+                        *got, buf = buf.split(b"\n")
+                        lines += got
+                        if len(lines) > 2000:
+                            break
+                    if lines:
+                        self.handle_lines(lines)
+                    if eof and not self.kmsg_is_dev:
+                        if self.until_eof:
+                            break
+                        time.sleep(timeout)
+                self.maybe_sync()
+                now = time.monotonic()
+                if now >= next_tick:
+                    self.tick()
+                    # GPU runtime-suspended: sample slower (fewer wakeups with the screen off);
+                    # it is back to TELEMETRY_INTERVAL within one idle interval of the GPU waking
+                    step = self.idle_interval if self.ring and self.ring[-1].split()[3:4] == ["S"] else self.interval
+                    next_tick += step
+                    if next_tick < now:
+                        next_tick = now + step
+                if now - last_flush >= self.flush_every:
+                    self.flush_telemetry()
+                    last_flush = now
+                if now - last_scan >= 60:        # backstop for a dump udev did not report
+                    last_scan = now
+                    if devcd_list(self.cfg):
+                        self.kick_devcd("scan")
+        finally:
+            if self.devcd_thread:
+                self.devcd_thread.join(timeout=60)
+            if self.suppressed:
+                self.pending.append("[%s] omamobile-crash: %d matching lines suppressed (limit %d per %gs)"
+                                    % (time.strftime("%H:%M:%S"), self.suppressed, self.rate_max, self.rate_win))
+                self.suppressed = 0
+            self.maybe_sync(force=True)
+            self.tick()                       # the state at stop, too
+            self.flush_telemetry(force=True)
+            self.pmsg.write("B %s stop %.1f\n" % (self.bid[:8], uptime(self.cfg)))
+            os.close(fd)
+        log("stopped: %d matching lines, %d fault events, %d GPU events" %
+            (self.counts["matched"], self.counts["events"], self.counts["gpu"]))
+        return 0
+
+
+# ---------------------------------------------------------------- boot correlation
+
+def regmap_read(path, regs):
+    """{reg: 'xx'} from a regmap debugfs 'registers' file, read by offset (fixed-width lines)."""
+    out = {}
+    try:
+        with open(path, "rb") as f:
+            first = f.readline()
+            if not first or b":" not in first:
+                return out
+            width = len(first)
+            base = int(first.split(b":")[0], 16)
+            for r in regs:
+                f.seek((r - base) * width)
+                ln = f.readline().decode(errors="replace").strip()
+                a, _, v = ln.partition(":")
+                try:
+                    if int(a, 16) == r:
+                        out[r] = v.strip()
+                        continue
+                except ValueError:
+                    pass
+                out[r] = "?"
+    except OSError:
+        pass
+    return out
+
+
+def reset_regs(cfg, bdir):
+    """RESET_REGS='name=REGMAP_ID:0xADDR[,0xADDR...] ...' -> 'name=val ...'; full ranges in reset-regs.txt."""
+    spec = cfg.get("RESET_REGS", "").split()
+    if not spec:
+        return "-"
+    root = cfg.get("REGMAP_DIR", "/sys/kernel/debug/regmap")
+    parts = []
+    for item in spec:
+        name, _, rest = item.partition("=")
+        rid, _, addrs = rest.partition(":")
+        regs = [int(a, 16) for a in addrs.split(",") if a]
+        vals = regmap_read(os.path.join(root, rid, "registers"), regs)
+        parts.append("%s=%s" % (name, "".join(vals.get(r, "?") for r in regs)))
+    dump = []
+    for item in cfg.get("RESET_DUMP", "").split():
+        rid, _, rng = item.partition(":")
+        lo, _, hi = rng.partition("-")
+        try:
+            regs = list(range(int(lo, 16), int(hi, 16) + 1))
+        except ValueError:
+            continue
+        vals = regmap_read(os.path.join(root, rid, "registers"), regs)
+        dump.append("# %s %s" % (rid, rng))
+        dump += ["%04x: %s" % (r, vals[r]) for r in regs if vals.get(r, "?") != "?"]
+    if dump:
+        with open(os.path.join(bdir, "reset-regs.txt"), "w") as f:
+            f.write("\n".join(dump) + "\n")
+    return " ".join(parts)
+
+
+def journal_prev(cfg, prev_bid):
+    """(last lines, last monotonic seconds) of the previous boot from the journal."""
+    jc = cfg.get("JOURNALCTL", "journalctl")
+    if not prev_bid or not shutil.which(jc.split()[0]):
+        return [], None
+    try:
+        r = subprocess.run(jc.split() + ["-b", prev_bid, "-n", cfg.get("BOOT_JOURNAL_LINES", "40"), "--no-pager",
+                                         "-q", "-o", "short-monotonic"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return [], None
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    up = None
+    for l in reversed(lines):
+        m = re.match(r"^\[\s*(\d+\.\d+)\]", l)
+        if m:
+            up = float(m.group(1))
+            break
+    return lines, up
+
+
+def copy_pstore(cfg, bdir):
+    """Copy this boot's pstore records (systemd-pstore moves them from /sys/fs/pstore to
+    /var/lib/systemd/pstore, flat, overwriting) into the per-boot dir. Returns names."""
+    dst = os.path.join(bdir, "pstore")
+    names = []
+    since = time.time() - uptime(cfg) - 5
+    for src in cfg.get("PSTORE_DIRS", "/sys/fs/pstore /var/lib/systemd/pstore").split():
+        for dp, _, files in os.walk(src):
+            for fn in files:
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                # archived copies: only those made this boot (rename/copy sets ctime; mtime may be 1970)
+                if not src.startswith("/sys") and max(st.st_mtime, st.st_ctime) < since and not cfg.get("PSTORE_ALL"):
+                    continue
+                if st.st_size > (8 << 20):
+                    continue
+                os.makedirs(dst, exist_ok=True)
+                rel = os.path.relpath(p, src).replace("/", "_")
+                try:
+                    shutil.copy2(p, os.path.join(dst, rel))
+                    names.append(rel)
+                except OSError:
+                    pass
+    return sorted(set(names))
+
+
+def read_text(path, limit=8 << 20):
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def cmd_boot(cfg, args):
+    state = cfg["STATE_DIR"]
+    os.makedirs(os.path.join(state, "boots"), exist_ok=True)
+    bid = boot_id(cfg)
+    cur = os.path.join(state, "current-boot")
+    prev = (rd(cur, 256) or "").split()
+    prev_bid = prev[0] if prev else ""
+    if prev_bid == bid:
+        log("boot %s already recorded" % bid[:8])
+        return 0
+    bstart = time.strftime("%Y%m%dT%H%M%S", time.localtime(time.time() - uptime(cfg)))
+    bdir = os.path.join(state, "boots", "%s-%s" % (bstart, bid[:8]))
+    os.makedirs(bdir, exist_ok=True)
+    names = copy_pstore(cfg, bdir)
+    pdir = os.path.join(bdir, "pstore")
+    console = dmesg = pmsg = ""
+    for n in names:
+        if n.startswith("console-ramoops"):
+            console += read_text(os.path.join(pdir, n))
+        elif n.startswith("dmesg-ramoops") or "dmesg" in n:
+            dmesg += read_text(os.path.join(pdir, n))
+        elif n.startswith("pmsg-ramoops"):
+            pmsg += read_text(os.path.join(pdir, n))
+    try:
+        with open(os.path.join(bdir, "cmdline"), "w") as f:
+            f.write(redact_cmdline(rd(cfg.get("CMDLINE", "/proc/cmdline"), 4096) or "") + "\n")
+    except OSError:
+        pass
+    regs = reset_regs(cfg, bdir)
+
+    # how did the previous boot end?
+    clean = prev_bid and os.path.exists(os.path.join(state, "clean-shutdown", prev_bid))
+    con_tail = [l for l in console.splitlines() if l.strip()][-30:]
+    reboot_line = any(re.search(cfg.get("CONSOLE_REBOOT", r"reboot: (Restarting system|Power down)"), l)
+                      for l in con_tail[-10:])
+    panic = bool(re.search(r"Kernel panic|Oops|BUG:|Internal error", dmesg + "\n".join(con_tail)))
+    if not prev_bid:
+        end = "first-record"
+    elif clean:
+        end = "clean"
+    elif panic:
+        end = "panic"
+    elif reboot_line:
+        end = "reboot-no-shutdown"     # reboot(2) without a clean stop of the units
+    else:
+        end = "unclean"                # hard reset, power loss or hang: see reset_regs and pstore
+
+    # uptime at death: the newest of pmsg telemetry, our disk telemetry, the journal
+    up, src = None, "-"
+    pm_rows = []
+    want = prev_bid[:8]
+    in_prev = False
+    for l in pmsg.splitlines():
+        if l.startswith("B "):
+            in_prev = l.split()[1:2] == [want]
+            continue
+        if in_prev:
+            pm_rows.append(l)
+    for l in reversed(pm_rows):
+        f = l.split()
+        if f[:1] == ["T"] and len(f) > 2:
+            try:
+                up, src = float(f[2]), "pmsg"
+            except ValueError:
+                pass
+            break
+    tfiles = sorted(glob.glob(os.path.join(state, "telemetry", "*-%s.tsv" % want))) if want else []
+    if tfiles:
+        last = [l for l in read_text(tfiles[-1]).splitlines() if l and not l.startswith("#")]
+        if last:
+            try:
+                tu = float(last[-1].split()[1])
+                if up is None or tu > up:
+                    up, src = tu, "telemetry"
+            except (IndexError, ValueError):
+                pass
+    jlines, ju = journal_prev(cfg, prev_bid)
+    if ju is not None and (up is None or ju > up):
+        up, src = ju, "journal"
+    if jlines:
+        with open(os.path.join(bdir, "prev-journal-tail.txt"), "w") as f:
+            f.write("\n".join(jlines) + "\n")
+    if pm_rows:
+        with open(os.path.join(bdir, "prev-pmsg-tail.txt"), "w") as f:
+            f.write("\n".join(pm_rows[-300:]) + "\n")
+
+    # what the previous boot logged that matters
+    ev_lines = [l for l in read_text(os.path.join(state, "events.log")).splitlines() if " boot=%s " % want in l]
+    k_prev = [l[9:] for l in read_text(os.path.join(state, "kmsg.log")).splitlines() if want and l.startswith(want)]
+    k_prev += [l[2:] for l in pm_rows if l.startswith("K ")]
+    gre = cregex(cfg, "GPU_EVENT")
+    gpu_n = len({l for l in k_prev if gre and gre.search(l)})
+    dumps = len(glob.glob(os.path.join(state, "gpu", "*-%s-*" % want))) if want else 0
+    last_event = ev_lines[-1].split(" ", 3)[-1] if ev_lines else (k_prev[-1] if k_prev else "")
+    last_journal = jlines[-1] if jlines else ""
+    last_console = con_tail[-1] if con_tail else ""
+    pst = ",".join(sorted({re.sub(r"-ramoops.*|[-_.]\d+$", "", n) for n in names})) or "-"
+    row = "\t".join([bstart, bid[:8], prev_bid[:8] or "-", end, "%.0f" % up if up is not None else "-", src,
+                     clean_field(regs, 200), pst, str(gpu_n), str(dumps), clean_field(last_event),
+                     clean_field(last_journal), clean_field(last_console)])
+    boots = os.path.join(state, "boots.tsv")
+    rotate(boots, cint(cfg, "BOOTS_TSV_MAX_KB", 512) << 10, 2)
+    fsync_append(boots, (BOOTS_HEADER + "\n" if not os.path.exists(boots) else "") + row + "\n")
+    with open(os.path.join(bdir, "summary.txt"), "w") as f:
+        f.write(BOOTS_HEADER.replace("\t", "\n").lstrip("# ") + "\n\n" + row.replace("\t", "\n") + "\n")
+    tmp = cur + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("%s %s\n" % (bid, bstart))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, cur)
+    fsync_dir(state)
+    # old clean-shutdown markers and per-boot dirs
+    cs = os.path.join(state, "clean-shutdown")
+    if os.path.isdir(cs):
+        for m in os.listdir(cs):
+            if m != prev_bid:
+                try:
+                    os.unlink(os.path.join(cs, m))
+                except OSError:
+                    pass
+    prune_dir_entries(os.path.join(state, "boots"), cint(cfg, "BOOTS_KEEP", 40))
+    enforce_total(cfg)
+    log("previous boot %s ended %s (uptime %s s from %s); reset regs %s; pstore %s"
+        % (prev_bid[:8] or "-", end, "%.0f" % up if up is not None else "?", src, regs, pst))
+    return 0
+
+
+def cmd_shutdown(cfg, args):
+    d = os.path.join(cfg["STATE_DIR"], "clean-shutdown")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, boot_id(cfg))
+    with open(p, "w") as f:
+        f.write("%s uptime %.1f\n" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), uptime(cfg)))
+        f.flush()
+        os.fsync(f.fileno())
+    fsync_dir(d)
+    Pmsg(cfg).write("B %s clean-shutdown %.1f\n" % (boot_id(cfg)[:8], uptime(cfg)))
+    return 0
+
+
+def cmd_status(cfg, args):
+    st = cfg["STATE_DIR"]
+    print("state: %s (%.1f MiB of %s MiB)" % (st, dir_size(st) / 1048576.0, cfg.get("TOTAL_MAX_MB")))
+    print("config: %s" % cfg.get("_LOADED"))
+    print("watcher: %s" % (rd(os.path.join(cfg["RUN_DIR"], "watch-cost.txt"), 256) or "no cost sample yet"))
+    print("pending devcoredumps: %s" % (" ".join(os.path.basename(p) for p in devcd_list(cfg)) or "none"))
+    g = sorted(glob.glob(os.path.join(st, "gpu", "*")))
+    print("saved devcoredumps: %d%s" % (len(g), (" (newest %s)" % os.path.basename(g[-1])) if g else ""))
+    rows = [l for l in read_text(os.path.join(st, "boots.tsv")).splitlines() if l and not l.startswith("#")]
+    print("last boots (start boot prev end uptime src ...):")
+    for r in rows[-int(args[0]) if args and args[0].isdigit() else -10:]:
+        print("  " + " | ".join(r.split("\t")[:10]))
+    ev = read_text(os.path.join(st, "events.log")).splitlines()
+    print("last fault events:")
+    for l in ev[-5:]:
+        print("  " + l[:200])
+    return 0
+
+
+def cmd_config(cfg, args):
+    for k in sorted(cfg):
+        print("%s=%s" % (k, cfg[k]))
+    return 0
+
+
+def main(argv):
+    cfg = load_config()
+    cfg.setdefault("STATE_DIR", "/var/lib/mobile-os/crash")
+    cfg.setdefault("RUN_DIR", "/run/omamobile-crash")
+    cmd = argv[1] if len(argv) > 1 else "status"
+    args = argv[2:]
+    if cmd == "watch":
+        return Watcher(cfg, until_eof="--until-eof" in args).run()
+    if cmd == "devcoredump":
+        return cmd_devcoredump(cfg, args)
+    if cmd == "boot":
+        return cmd_boot(cfg, args)
+    if cmd == "shutdown":
+        return cmd_shutdown(cfg, args)
+    if cmd == "status":
+        return cmd_status(cfg, args)
+    if cmd == "config":
+        return cmd_config(cfg, args)
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
