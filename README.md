@@ -38,7 +38,7 @@ Disk use is bounded. `TOTAL_MAX_MB` (256) caps everything, and the oldest dumps,
 
 ```sh
 # build (arch any: on the phone, or on any Arch machine; check() runs the offline tests)
-cd packages/omamobile-crash-forensics && makepkg -f
+makepkg -f
 sudo pacman -U omamobile-crash-forensics-*-any.pkg.tar.zst   # enables and starts both units
 omamobile-crash status
 systemctl is-active omamobile-crash-watch.service omamobile-crash-boot.service
