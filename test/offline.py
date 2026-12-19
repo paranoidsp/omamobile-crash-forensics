@@ -173,13 +173,11 @@ ok("hangcheck recover!" in ev and "crash detected" in ev and "wlan0" not in ev, 
 pm = rd(T + "/pmsg")
 ok(pm.startswith("B 11111111 start") and "\nK [  180.000000] <4> adreno" in pm and "\nT " in pm,
    "pmsg gets the boot marker, matched lines and telemetry")
-tel = [f for f in os.listdir(st + "/telemetry")]
-ok(len(tel) == 1 and tel[0].endswith("-11111111.tsv"), "telemetry file per boot")
-rows = [l for l in rd(st + "/telemetry/" + tel[0]).splitlines() if not l.startswith("#")]
-f = rows[-1].split()
-ok(f[2] == "585" and f[3] == "A" and f[5] == "51000" and f[6] == "47000" and f[9] == "3987" and f[10] == "-450"
-   and f[11] == "73" and f[12] == "4000" and f[14] == "4080000.remoteproc:run", "telemetry row: %s" % rows[-1])
-ok("ignored-zone" not in rows[-1] and f[7] == "51000", "THERMAL_MATCH selects zones")
+pm_rows = [l for l in pm.splitlines() if l.startswith("T ")]
+f = pm_rows[-1].split()
+ok(f[3] == "585" and f[4] == "A" and f[6] == "51000" and f[7] == "47000" and f[10] == "3987" and f[11] == "-450"
+   and f[12] == "73" and f[13] == "4000" and f[15] == "4080000.remoteproc:run", "telemetry row (pmsg): %s" % pm_rows[-1])
+ok("ignored-zone" not in pm_rows[-1] and f[8] == "51000", "THERMAL_MATCH selects zones")
 dumps = sorted(os.listdir(st + "/gpu"))
 ok(len(dumps) == 1 and dumps[0].endswith("-11111111-devcd1"), "GPU devcoredump saved (%s)" % dumps)
 dd = st + "/gpu/" + dumps[0]
@@ -224,6 +222,66 @@ for i in (4, 5, 6):
 run("devcoredump", "--all", conf_extra="DEVCD_KEEP=3\n")
 ok(sorted(os.listdir(st + "/gpu"))[-1].endswith("devcd6") and len(os.listdir(st + "/gpu")) == 3,
    "DEVCD_KEEP bounds the saved dumps")
+
+# --- telemetry stays in RAM: no disk telemetry without a fault; a fault dumps the pre-fault ring and a post window
+import time
+LT = T + "/live"
+LCONF = os.path.join(T, "live.conf")
+w(LCONF, BASE_CONF + "STATE_DIR=%s/state\nRUN_DIR=%s/run\nKMSG=%s/kmsg\nPMSG=%s/pmsg\n"
+  "TELEMETRY_INTERVAL=0.2\nTELEMETRY_IDLE_INTERVAL=0.2\nTELEMETRY_RING_SECONDS=60\nTELEMETRY_POST_SECONDS=2\n"
+  "TELEMETRY_POST_FLUSH=0.5\nTELEMETRY_DUMP_MIN_GAP=1\nDEVCD_DIR=%s/devcd\n" % (LT, LT, LT, LT, LT))
+os.makedirs(LT, exist_ok=True)
+w(LT + "/kmsg", "6,1,1000000,-;Booting Linux\n6,2,2000000,-;wlan0: associated\n")
+w(LT + "/pmsg", "")
+env = dict(os.environ, OMAMOBILE_CRASH_SHARE=SHARE, OMAMOBILE_CRASH_CONF=LCONF)
+proc = subprocess.Popen([sys.executable, "-I", BIN, "watch"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def files(sub):
+    d = LT + "/state/" + sub
+    return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+
+def tree_stamp():
+    out = {}
+    for dp, _, fns in os.walk(LT + "/state"):
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            out[fp] = (os.stat(fp).st_mtime_ns, os.stat(fp).st_size)
+    return out
+
+
+time.sleep(3)
+idle_a = tree_stamp()
+time.sleep(2)
+ok(files("telemetry") == [] and tree_stamp() == idle_a and not [k for k in idle_a if os.path.getsize(k) > 0],
+   "idle: no telemetry on disk and nothing in the state dir changes (%s)" % sorted(idle_a))
+ok(rd(LT + "/pmsg").count("\nT ") >= 10, "idle: telemetry still goes to pmsg (%d rows)" % rd(LT + "/pmsg").count("\nT "))
+with open(LT + "/kmsg", "a") as kf:
+    kf.write("4,3,9000000,-;adreno 2c00000.gpu: *** gpu fault: ttbr0=0 iova=0x1000 dir=WRITE source=CCU\n")
+time.sleep(1.2)
+pre = [f for f in files("telemetry") if f.endswith("-pre.tsv")]
+ok(len(pre) == 1 and "gpu fault" in rd(LT + "/state/telemetry/" + pre[0]), "a fault dumps the pre-fault ring")
+pre_rows = [l for l in rd(LT + "/state/telemetry/" + pre[0]).splitlines() if l and not l.startswith("#")]
+ok(len(pre_rows) >= 8, "pre-fault file holds the ring (%d rows)" % len(pre_rows))
+ok("gpu fault" in rd(LT + "/state/kmsg.log"), "the fault line itself goes to disk promptly")
+time.sleep(3)
+post = [f for f in files("telemetry") if f.endswith("-post.tsv")]
+ok(len(post) == 1, "a fault opens a post-fault file")
+post_rows = [l for l in rd(LT + "/state/telemetry/" + post[0]).splitlines() if l and not l.startswith("#")]
+ok(8 <= len(post_rows) <= 16, "post window holds about TELEMETRY_POST_SECONDS of rows (%d)" % len(post_rows))
+after = tree_stamp()
+time.sleep(2)
+ok(tree_stamp() == after, "back to RAM-only after the post window (no file changed in 2 s)")
+# a remoteproc state change marked as a fault by FAULT_STATE opens a new window
+time.sleep(1)
+w(S + "/class/remoteproc/remoteproc0/state", "crashed\n")
+time.sleep(1.5)
+ok(len([f for f in files("telemetry") if f.endswith("-pre.tsv")]) == 2, "a remoteproc 'crashed' state change is a fault")
+w(S + "/class/remoteproc/remoteproc0/state", "running\n")
+proc.terminate()
+proc.wait(timeout=30)
+ok(proc.returncode == 0, "watcher stops cleanly")
 
 # --- boot correlation. Boot 1 (first record) ...
 run("boot")

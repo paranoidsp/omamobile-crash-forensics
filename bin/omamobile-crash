@@ -6,7 +6,8 @@ the ones that end in an instant hard reset (RAM and page cache lost).
   omamobile-crash watch [--until-eof]   daemon (omamobile-crash-watch.service):
         follows /dev/kmsg, keeps lines matching KMSG_MATCH (fsync'd file + pstore pmsg),
         samples GPU/thermal/battery telemetry every TELEMETRY_INTERVAL s into a RAM ring
-        and pmsg, flushes it to disk every TELEMETRY_FLUSH s and at once on a fault
+        and pmsg only; the ring goes to disk (pre-fault file, then a post-fault file for
+        TELEMETRY_POST_SECONDS) only around a fault event
         (KMSG_EVENT), and saves pending GPU devcoredumps when a fault line arrives.
   omamobile-crash devcoredump [devcdN|--all]   save one (or every) pending devcoredump
         with its context, then free it (udev: omamobile-crash-devcoredump@.service).
@@ -339,6 +340,7 @@ class Telemetry:
         self.zones = []
         self.bat = None
         self.rprocs = []
+        self.states = {}
         self.discover()
 
     def discover(self):
@@ -382,6 +384,7 @@ class Telemetry:
             mhz = str(f // 1000000) if f is not None else "-"
         if self.gpu_dev:
             st = rd(self.gpu_dev + "/power/runtime_status", 32) or "-"
+            self.states["gpu"] = st
             pm = {"active": "A", "suspended": "S", "suspending": "s", "resuming": "r",
                   "unsupported": "U", "error": "E"}.get(st, "?")
             act = rdi(self.gpu_dev + "/power/runtime_active_time")
@@ -411,7 +414,12 @@ class Telemetry:
         if m:
             mem = str(int(m.group(1)) // 1024)
         la = (rd(c.get("LOADAVG", "/proc/loadavg"), 64) or "-").split()[0]
-        rp = ",".join("%s:%s" % (n, (rd(p, 32) or "?")[:3]) for n, p in self.rprocs) or "-"
+        rpl = []
+        for n, p in self.rprocs:
+            full = rd(p, 32) or "?"
+            self.states["rproc:" + n] = full
+            rpl.append("%s:%s" % (n, full[:3]))
+        rp = ",".join(rpl) or "-"
 
         def s(v, div=1):
             return "-" if v is None else str(int(v / div))
@@ -674,11 +682,18 @@ def cmd_devcoredump(cfg, args):
     os.makedirs(os.path.join(cfg["STATE_DIR"], "gpu"), exist_ok=True)
     targets = devcd_list(cfg) if (not args or args[0] == "--all") else \
         [os.path.join(cfg.get("DEVCD_DIR", "/sys/class/devcoredump"), a) for a in args]
+    kept = False
     for t in targets:
         try:
-            capture_devcd(cfg, t, "udev" if args and args[0] != "--all" else "scan", pmsg=Pmsg(cfg))
+            kept = bool(capture_devcd(cfg, t, "udev" if args and args[0] != "--all" else "scan", pmsg=Pmsg(cfg))) or kept
         except OSError as e:
             log("%s: %s" % (t, e))
+    if kept:     # tell a running watcher: it opens the telemetry fault window (RAM-only flag, tmpfs)
+        try:
+            with open(os.path.join(cfg.get("RUN_DIR", "/run/omamobile-crash"), "fault.trigger"), "w") as f:
+                f.write("devcoredump\n")
+        except OSError:
+            pass
     return 0
 
 
@@ -699,14 +714,27 @@ class Watcher:
         self.ignore = cregex(cfg, "KMSG_IGNORE")
         self.kmsg_log = os.path.join(self.state, "kmsg.log")
         self.events_log = os.path.join(self.state, "events.log")
-        self.tel_path = os.path.join(self.state, "telemetry", "%s-%s.tsv" % (self.boot_start_ts(), self.bid[:8]))
+        self.tel_base = os.path.join(self.state, "telemetry", "%s-%s" % (self.boot_start_ts(), self.bid[:8]))
         self.interval = max(0.2, float(cfg.get("TELEMETRY_INTERVAL", "1")))
-        self.flush_every = max(1.0, float(cfg.get("TELEMETRY_FLUSH", "60")))
+        self.ring_seconds = max(5.0, float(cfg.get("TELEMETRY_RING_SECONDS", "120")))
+        self.post_seconds = max(1.0, float(cfg.get("TELEMETRY_POST_SECONDS", "30")))
+        self.post_max = max(self.post_seconds, float(cfg.get("TELEMETRY_POST_MAX_SECONDS", "300")))
+        self.post_flush = max(0.5, float(cfg.get("TELEMETRY_POST_FLUSH", "5")))
+        self.dump_gap = max(0.0, float(cfg.get("TELEMETRY_DUMP_MIN_GAP", "10")))
+        self.fault_state = cregex(cfg, "FAULT_STATE")
         self.idle_interval = max(self.interval, float(cfg.get("TELEMETRY_IDLE_INTERVAL", "5")))
         self.telemetry_on = cfg.get("TELEMETRY_ENABLE", "1") == "1"
         self.cost_mark = (time.monotonic(), sum(os.times()[:2]))
-        self.ring = deque(maxlen=max(10, cint(cfg, "TELEMETRY_RING", 600)))
-        self.unflushed = 0
+        self.ring = deque(maxlen=max(10, cint(cfg, "TELEMETRY_RING", 1000)))   # rows
+        self.ring_t = deque(maxlen=self.ring.maxlen)                           # monotonic time per row
+        self.unflushed = []          # post-fault rows not yet on disk
+        self.post_until = 0.0        # a post-fault disk window is open while monotonic() < this
+        self.post_start = 0.0
+        self.post_end = 0.0          # end of the last window (for DUMP_MIN_GAP)
+        self.post_next_flush = 0.0
+        self.post_path = None
+        self.fault_n = 0
+        self.prev_states = {}
         self.rate_max = cint(cfg, "KMSG_RATE_MAX", 60)
         self.rate_win = float(cfg.get("KMSG_RATE_WINDOW", "10"))
         self.rate_start = 0.0
@@ -724,6 +752,9 @@ class Watcher:
                 pass
         self.pending = []
         self.pending_events = []
+        self.trigger_file = os.path.join(self.rundir, "fault.trigger")
+        self.post_new = True
+        self.fault_flag = None
         self.last_sync = 0.0
         self.fsync_interval = max(0.25, float(cfg.get("FSYNC_INTERVAL", "1")))
         self.stop = False
@@ -779,6 +810,7 @@ class Watcher:
             self.counts["matched"] += 1
             if is_event:
                 self.counts["events"] += 1
+                self.fault("kmsg: " + msg[:60])
                 self.pending_events.append(line)
                 if self.gpu_event and self.gpu_event.search(msg):
                     gpu = True
@@ -805,7 +837,6 @@ class Watcher:
                 "%s boot=%s up=%.1f %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), self.bid[:8], uptime(self.cfg), w)
                 for w in self.pending_events))
             self.pending_events = []
-            self.flush_telemetry()
         try:
             with open(self.seq_file, "w") as f:
                 f.write("%s %d\n" % (self.bid, self.last_seq))
@@ -826,7 +857,8 @@ class Watcher:
                 found = devcd_list(self.cfg)
                 for p in found:
                     try:
-                        capture_devcd(self.cfg, p, trigger, self.tel, rows, self.pmsg)
+                        if capture_devcd(self.cfg, p, trigger, self.tel, rows, self.pmsg):
+                            self.fault_flag = "devcoredump kept (%s)" % os.path.basename(p)
                     except OSError as e:
                         log("devcoredump %s: %s" % (p, e))
                 if found or time.monotonic() > deadline:
@@ -840,9 +872,71 @@ class Watcher:
         if not self.tel:
             return
         row = self.tel.sample()
+        now = time.monotonic()
         self.ring.append(row)
-        self.unflushed += 1
-        self.pmsg.write("T %s\n" % row)
+        self.ring_t.append(now)
+        while self.ring_t and now - self.ring_t[0] > self.ring_seconds:
+            self.ring_t.popleft()
+            self.ring.popleft()
+        self.pmsg.write("T %s\n" % row)           # RAM only: the ring and ramoops, no disk
+        if now < self.post_until:
+            self.unflushed.append(row)
+        # a profile-marked state change (remoteproc crashed, GPU runtime-PM error) is a fault
+        if self.fault_state:
+            for k, v in self.tel.states.items():
+                if self.prev_states.get(k, v) != v and self.fault_state.search("%s=%s" % (k, v)):
+                    self.fault("state %s=%s" % (k, v))
+            self.prev_states = dict(self.tel.states)
+
+    def fault(self, why):
+        """Telemetry reaches disk only around a fault: the RAM ring (the pre-fault window) is
+        written with one fsync, then rows go to a post-fault file in batches for
+        TELEMETRY_POST_SECONDS. More faults inside the window extend it (up to
+        TELEMETRY_POST_MAX_SECONDS); a new window starts only DUMP_MIN_GAP s after the last."""
+        if not self.tel:
+            return
+        now = time.monotonic()
+        if now < self.post_until:
+            self.post_until = min(max(self.post_until, now + self.post_seconds), self.post_start + self.post_max)
+            return
+        if self.post_end and now - self.post_end < self.dump_gap:
+            return
+        self.fault_n += 1
+        base = "%s-f%02d" % (self.tel_base, self.fault_n)
+        pre = base + "-pre.tsv"
+        self.post_path = base + "-post.tsv"
+        stamp = "# fault at %s uptime %.1f: %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), uptime(self.cfg), why)
+        try:
+            fsync_append(pre, stamp + "# pre-fault ring, last %gs\n" % self.ring_seconds + TSV_HEADER + "\n"
+                         + "".join(r + "\n" for r in self.ring))
+            fsync_dir(os.path.dirname(pre))
+            prune_dir_entries(os.path.join(self.state, "telemetry"), cint(self.cfg, "TELEMETRY_KEEP_FILES", 40))
+        except OSError as e:
+            log("telemetry dump: %s" % e)
+        self.post_start = now
+        self.post_until = now + self.post_seconds
+        self.post_next_flush = now + self.post_flush
+        self.unflushed = []
+        self.post_new = True
+
+    def post_flush_due(self, now, final=False):
+        """Write the post-fault rows (one fsync per TELEMETRY_POST_FLUSH s) and close the window."""
+        if not self.post_path:
+            return
+        if self.unflushed and (final or now >= self.post_next_flush or now >= self.post_until):
+            try:
+                fsync_append(self.post_path, (("# post-fault rows\n" + TSV_HEADER + "\n") if self.post_new else "")
+                             + "".join(r + "\n" for r in self.unflushed))
+                self.post_new = False
+            except OSError as e:
+                log("telemetry post: %s" % e)
+            self.unflushed = []
+            self.post_next_flush = now + self.post_flush
+        if final or now >= self.post_until:
+            if self.post_until:
+                self.post_end = now
+            self.post_until = 0.0
+            self.post_path = None
 
     def record_cost(self):
         """The watcher's own CPU use since the last flush, for `omamobile-crash status`."""
@@ -859,19 +953,6 @@ class Watcher:
                     (re.search(r"VmRSS:\s+(\d+)", rd("/proc/self/status", 4096) or "") or [None, "?"])[1]))
         except OSError:
             pass
-
-    def flush_telemetry(self, force=False):
-        self.record_cost()
-        if not self.tel or not self.unflushed:
-            return
-        rows = list(self.ring)[-self.unflushed:]
-        self.unflushed = 0
-        new = not os.path.exists(self.tel_path)
-        rotate(self.tel_path, cint(self.cfg, "TELEMETRY_FILE_MAX_KB", 4096) << 10, 1)
-        fsync_append(self.tel_path, (TSV_HEADER + "\n" if new or not os.path.exists(self.tel_path) else "")
-                     + "".join(r + "\n" for r in rows))
-        if new:
-            prune_dir_entries(os.path.join(self.state, "telemetry"), cint(self.cfg, "TELEMETRY_KEEP_FILES", 20))
 
     def startup(self):
         self.pmsg.write("B %s start %s uptime %.1f omamobile-crash %s\n"
@@ -896,7 +977,7 @@ class Watcher:
         fd = self.open_kmsg()
         buf = b""
         next_tick = time.monotonic()
-        last_flush = time.monotonic()
+        last_cost = time.monotonic()
         last_scan = time.monotonic()
         log("watching %s (boot %s, %d telemetry zones, pmsg %s)"
             % (self.cfg.get("KMSG"), self.bid[:8], len(self.tel.zones) if self.tel else 0,
@@ -906,6 +987,9 @@ class Watcher:
                 timeout = max(0.0, next_tick - time.monotonic())
                 if self.pending or self.pending_events:
                     timeout = min(timeout, 0.25)
+                if self.post_path:
+                    timeout = min(timeout, 1.0)
+                timeout = min(timeout, 5.0)
                 if self.kmsg_is_dev:
                     r, _, _ = select.select([fd], [], [], timeout)
                 else:
@@ -945,9 +1029,20 @@ class Watcher:
                     next_tick += step
                     if next_tick < now:
                         next_tick = now + step
-                if now - last_flush >= self.flush_every:
-                    self.flush_telemetry()
-                    last_flush = now
+                if self.post_path:
+                    self.post_flush_due(now)
+                if now - last_cost >= 60:
+                    self.record_cost()
+                    last_cost = now
+                if os.path.exists(self.trigger_file):      # the udev-run devcoredump unit saved a dump
+                    try:
+                        os.unlink(self.trigger_file)
+                    except OSError:
+                        pass
+                    self.fault("devcoredump (udev)")
+                if self.fault_flag:                        # the watcher's own capture thread kept a dump
+                    why, self.fault_flag = self.fault_flag, None
+                    self.fault(why)
                 if now - last_scan >= 60:        # backstop for a dump udev did not report
                     last_scan = now
                     if devcd_list(self.cfg):
@@ -960,8 +1055,8 @@ class Watcher:
                                     % (time.strftime("%H:%M:%S"), self.suppressed, self.rate_max, self.rate_win))
                 self.suppressed = 0
             self.maybe_sync(force=True)
-            self.tick()                       # the state at stop, too
-            self.flush_telemetry(force=True)
+            self.tick()                       # the state at stop, too (ring and pmsg only)
+            self.post_flush_due(time.monotonic(), final=True)
             self.pmsg.write("B %s stop %.1f\n" % (self.bid[:8], uptime(self.cfg)))
             os.close(fd)
         log("stopped: %d matching lines, %d fault events, %d GPU events" %
@@ -1151,9 +1246,10 @@ def cmd_boot(cfg, args):
             except ValueError:
                 pass
             break
-    tfiles = sorted(glob.glob(os.path.join(state, "telemetry", "*-%s.tsv" % want))) if want else []
-    if tfiles:
-        last = [l for l in read_text(tfiles[-1]).splitlines() if l and not l.startswith("#")]
+    # optional: fault-window telemetry files (pre/post) on disk, only present if a fault dumped them
+    tfiles = sorted(glob.glob(os.path.join(state, "telemetry", "*-%s*.tsv" % want))) if want else []
+    for tf in tfiles:
+        last = [l for l in read_text(tf).splitlines() if l and not l.startswith("#")]
         if last:
             try:
                 tu = float(last[-1].split()[1])
