@@ -5,7 +5,7 @@
 # GPU/thermal/battery trail. Device-agnostic; per-SoC profiles in share/profiles.
 pkgname=omamobile-crash-forensics
 pkgver=$(cat "${startdir:-.}/version")
-pkgrel=3
+pkgrel=1
 pkgdesc="Omamobile crash forensics: kernel fault log (fsync + pstore pmsg), GPU devcoredump capture, per-boot reset record, GPU telemetry"
 arch=(any)
 url="https://github.com/paranoidsp/omamobile-crash-forensics"
