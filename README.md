@@ -47,7 +47,7 @@ ls -l /dev/pmsg0 /sys/fs/pstore          # pmsg present = reset-proof channel on
 
 Verify it end to end without a crash: `sudo sh -c 'echo "<4>drm test: gpu fault test line" > /dev/kmsg'`. Within a second the line is in `/var/lib/mobile-os/crash/kmsg.log` and `events.log`. A clean `reboot` then shows up as `clean` in `boots.tsv`.
 
-To remove it, run `sudo pacman -R omamobile-crash-forensics`; the data in `/var/lib/mobile-os/crash` stays. Design rule (KV, 2026-12-19): telemetry stays in RAM and goes to disk only around faults. To turn telemetry off, set `TELEMETRY_ENABLE=0` in `/etc/omamobile/crash-forensics.conf` and restart the watcher.
+To remove it, run `sudo pacman -R omamobile-crash-forensics`; the data in `/var/lib/mobile-os/crash` stays. Design rule: telemetry stays in RAM and goes to disk only around faults. To turn telemetry off, set `TELEMETRY_ENABLE=0` in `/etc/omamobile/crash-forensics.conf` and restart the watcher.
 
 ## Reading the evidence
 
