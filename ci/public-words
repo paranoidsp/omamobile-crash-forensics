@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""public-words REV-RANGE...: nothing a person said to us goes into a public repository without their yes.
+
+Reads what our own commits in the range add, and their messages, and refuses
+  - the owner's initials, in any new line of text or message;
+  - a quotation next to the owner's name, or next to "owner", "human" or "user" saying something.
+Write the reason in your own words instead. Commits by others (upstream's) are not read.
+Exit: 0 nothing found, 1 refused (commit, file and line; the words themselves are not repeated), 2 cannot read the range.
+"""
+import re
+import subprocess
+import sys
+
+OURS = re.compile(r"@wisefowl\.org$", re.I)
+INITIALS = re.compile(r"(?<![A-Za-z0-9_])K[V](?![A-Za-z0-9_])")
+SAID = re.compile(r"""\bkarthik\b[^"“\n]{0,80}["“][^"”\n]{8,}|\bkarvi\s*(?:said|wrote|asked|:|,)[^"“\n]{0,60}["“][^"”\n]{8,}"""
+                  r"""|\b(?:owner|human|user)\b(?:'s words)?\s*(?:\([^)\n]*\)|,\s*[\d-]{8,10})?\s*(?:said|says|wrote|asked|:)\s*[^"“\n]{0,20}["“][^"”\n]{8,}""", re.I)
+
+
+def git(*a):
+    r = subprocess.run(["git", *a], capture_output=True)
+    if r.returncode:
+        print("public-words: " + r.stderr.decode(errors="replace").strip(), file=sys.stderr)
+        sys.exit(2)
+    return r.stdout.decode(errors="replace")
+
+
+def why(text):
+    return "the owner's initials" if INITIALS.search(text) else "a quotation of someone" if SAID.search(text) else ""
+
+
+def findings(commit):
+    msg = git("show", "-s", "--format=%B", commit)
+    for i, line in enumerate(msg.splitlines(), 1):
+        # a trailer such as Co-authored-by names people on purpose
+        if why(line) and not re.match(r"[A-Za-z-]+-by: ", line):
+            yield f"message, line {i}", why(line)
+    name, n = "", 0
+    for line in git("show", "--format=", "--unified=0", "--no-color", "--no-ext-diff", "--no-prefix", "-m", "--first-parent", commit).splitlines():
+        if line.startswith("+++ "):
+            name = line[4:]
+        elif m := re.match(r"@@ -\S+ \+(\d+)", line):
+            n = int(m[1]) - 1
+        elif line.startswith("+"):
+            n += 1
+            if why(line[1:]):
+                yield f"{name}:{n}", why(line[1:])
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 2
+    bad = 0
+    for row in git("log", "--format=%H %ae", *argv).splitlines():
+        commit, mail = row.split(" ", 1)
+        if not OURS.search(mail):
+            continue
+        for where, what in findings(commit):
+            print(f"{commit[:8]} {where}: {what}", file=sys.stderr)
+            bad += 1
+    if bad:
+        print("public-words: this repository is public. Give the reason in your own words, without the person.", file=sys.stderr)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

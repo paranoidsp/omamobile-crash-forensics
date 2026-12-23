@@ -25,6 +25,16 @@ jobs:
       - name: Packages
         run: pacman -Syu --noconfirm --needed base-devel git python shellcheck ruff systemd
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # public-words reads every new commit
+      - name: New commits give reasons in our own words (ci/public-words)
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.before || github.event.pull_request.base.sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD~1
+          ci/public-words "$BASE..HEAD"
       - name: A build user
         run: |
           useradd -m ci
